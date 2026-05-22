@@ -24,6 +24,10 @@ profile.cov
 go.work
 go.work.sum
 
+# Local build and database artifacts
+bin/
+data/
+
 # env file
 .env
 
