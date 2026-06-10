@@ -190,7 +190,7 @@ func TestCalculateMonthlyProfitRequiresCompleteSnapshots(t *testing.T) {
 }
 
 func TestValidateDashboardPeriod(t *testing.T) {
-	for _, period := range []string{"", "ytd", "1y", "all"} {
+	for _, period := range []string{"", "week", "month", "quarter", "year", "ytd", "1y", "all"} {
 		if _, err := validateDashboardPeriod(period); err != nil {
 			t.Fatalf("period %q should be valid: %v", period, err)
 		}
@@ -203,6 +203,26 @@ func TestValidateDashboardPeriod(t *testing.T) {
 
 func TestDashboardPeriodStartDate(t *testing.T) {
 	today := time.Date(2026, 5, 18, 12, 0, 0, 0, time.Local)
+
+	week, ok := dashboardPeriodStartDate("week", today)
+	if !ok || week != "2026-05-18" {
+		t.Fatalf("week start = %s/%v, want 2026-05-18/true", week, ok)
+	}
+
+	month, ok := dashboardPeriodStartDate("month", today)
+	if !ok || month != "2026-05-01" {
+		t.Fatalf("month start = %s/%v, want 2026-05-01/true", month, ok)
+	}
+
+	quarter, ok := dashboardPeriodStartDate("quarter", today)
+	if !ok || quarter != "2026-04-01" {
+		t.Fatalf("quarter start = %s/%v, want 2026-04-01/true", quarter, ok)
+	}
+
+	year, ok := dashboardPeriodStartDate("year", today)
+	if !ok || year != "2026-01-01" {
+		t.Fatalf("year start = %s/%v, want 2026-01-01/true", year, ok)
+	}
 
 	ytd, ok := dashboardPeriodStartDate("ytd", today)
 	if !ok || ytd != "2026-01-01" {

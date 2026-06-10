@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -199,7 +200,7 @@ func (s TransactionService) CreateTransaction(ctx context.Context, input Transac
 			result = TransactionResult{TransactionID: txItem.ID, HoldingID: txItem.HoldingID, Holding: holdingItem, Warnings: warnings}
 			return nil
 		case "dividend":
-			if defaultString(input.DividendType, "cash") == "reinvest" {
+			if isShareChangingDividendType(input.DividendType) {
 				updated, err := s.applyDividendReinvest(ctx, tx, input, assetItem.Currency, amount)
 				if err != nil {
 					return err
@@ -259,7 +260,7 @@ func validateAssetForTransaction(ctx context.Context, tx repository.TransactionR
 	case "sell", "fee":
 		requiresExistingHolding = true
 	case "dividend":
-		requiresExistingHolding = defaultString(input.DividendType, "cash") != "reinvest"
+		requiresExistingHolding = !isShareChangingDividendType(input.DividendType)
 	}
 	if !requiresExistingHolding {
 		return apierrors.New("ASSET_DISABLED_FOR_NEW_TRANSACTION", "标的已停用，不能新增买入、复投或无持仓交易")
@@ -655,7 +656,15 @@ func (s TransactionService) applySell(ctx context.Context, tx repository.Transac
 	var soldCostPtr *string
 	var realizedPtr *string
 	if item.CostAmount != nil && oldCost.IsPositive() {
-		soldCost = oldCost.Mul(sellQty).Div(oldQty)
+		lots, err := s.currentHoldingCostLots(ctx, tx, item)
+		if err != nil {
+			return holding.Holding{}, holding.Holding{}, nil, nil, err
+		}
+		if _, lotSoldCost, ok := consumeHIFOCostLots(lots, sellQty); ok {
+			soldCost = lotSoldCost
+		} else {
+			soldCost = oldCost.Mul(sellQty).Div(oldQty)
+		}
 		realized := amount.Sub(fee).Sub(soldCost)
 		soldCostPtr = decimalPtr(soldCost, 4)
 		realizedPtr = decimalPtr(realized, 4)
@@ -857,55 +866,251 @@ func (s TransactionService) replayHoldingTransactionsAfterAnchor(ctx context.Con
 		return holding.Holding{}, err
 	}
 	result := base
+	lots := holdingCostLotsFromBase(base)
 	for _, item := range items {
-		amount := mustDecimal(item.Amount)
-		fee := mustDecimal(item.Fee)
-		switch item.TxType {
-		case "buy":
-			result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
-			cost := optionalDecimal(result.CostAmount).Add(amount).Add(fee)
-			result.CostAmount = decimalPtr(cost, 4)
-			result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
-			setTransactionLatestPrice(&result, item.Price)
-			result.Status = "holding"
-		case "sell":
-			if item.Quantity == nil {
-				return holding.Holding{}, transactionReplayInvalidError(item, "卖出交易缺少数量，无法重放持仓")
-			}
-			oldQty := optionalDecimal(result.Quantity)
-			sellQty := optionalDecimal(item.Quantity)
-			if !oldQty.IsPositive() || sellQty.GreaterThan(oldQty) {
-				return holding.Holding{}, transactionReplayInvalidError(item, fmt.Sprintf("卖出数量 %s 超过可用持仓 %s，无法重放持仓", sellQty.StringFixed(8), oldQty.StringFixed(8)))
-			}
-			oldCost := optionalDecimal(result.CostAmount)
-			oldMarket := mustDecimal(result.MarketValue)
-			if result.CostAmount != nil && oldCost.IsPositive() {
-				soldCost := oldCost.Mul(sellQty).Div(oldQty)
-				result.CostAmount = decimalPtr(oldCost.Sub(soldCost), 4)
-			}
-			remainingQty := oldQty.Sub(sellQty)
-			result.Quantity = decimalPtr(remainingQty, 8)
-			result.MarketValue = oldMarket.Mul(remainingQty).Div(oldQty).StringFixed(4)
-			setTransactionLatestPrice(&result, item.Price)
-			if remainingQty.IsZero() {
-				result.Status = "cleared"
-			}
-		case "dividend":
-			if item.DividendType == "reinvest" {
-				result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
-				cost := optionalDecimal(result.CostAmount).Add(amount)
-				result.CostAmount = decimalPtr(cost, 4)
-				result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
-				setTransactionLatestPrice(&result, item.Price)
-				result.Status = "holding"
-			}
+		var replayErr error
+		result, lots, replayErr = replayHoldingTransactionWithLots(result, lots, item)
+		if replayErr != nil {
+			return holding.Holding{}, replayErr
 		}
-		updateFloatingAndReturn(&result)
 	}
 	if result.Quantity != nil && optionalDecimal(result.Quantity).IsZero() && mustDecimal(result.MarketValue).IsZero() {
 		result.Status = "cleared"
 	}
 	return result, nil
+}
+
+type holdingCostLot struct {
+	Quantity         decimal.Decimal
+	Cost             decimal.Decimal
+	OriginalQuantity decimal.Decimal
+	Source           string
+	TransactionID    uint64
+	Date             string
+	Sequence         int
+}
+
+func (s TransactionService) currentHoldingCostLots(ctx context.Context, tx repository.TransactionRepository, item holding.Holding) ([]holdingCostLot, error) {
+	base := zeroHoldingForCostLots(item)
+	dateFrom := ""
+	var afterTransactionID *uint64
+	includeDate := false
+
+	if anchor, err := tx.LatestEffectiveHoldingCorrection(ctx, item.ID); err == nil {
+		parsed, parseErr := holdingFromJSON(anchor.AfterJSON)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		base = parsed
+		dateFrom = anchor.CorrectionDate
+		afterTransactionID = anchor.AnchorTransactionID
+		includeDate = anchor.AnchorTransactionID == nil
+	} else if !repository.IsNotFound(err) {
+		return nil, err
+	} else if setupJSON, setupDate, setupErr := tx.GetSetupInitialHoldingAnchor(ctx, item.ID); setupErr == nil {
+		parsed, parseErr := holdingFromJSON(setupJSON)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		base = parsed
+		dateFrom = setupDate
+		includeDate = true
+	} else if !repository.IsNotFound(setupErr) {
+		return nil, setupErr
+	}
+
+	lots := holdingCostLotsFromBase(base)
+	items, err := tx.ListNormalTransactionsForHoldingRebuild(ctx, item.AccountID, item.AssetID, dateFrom, afterTransactionID, includeDate)
+	if err != nil {
+		return nil, err
+	}
+	state := base
+	for _, txItem := range items {
+		var replayErr error
+		state, lots, replayErr = replayHoldingTransactionWithLots(state, lots, txItem)
+		if replayErr != nil {
+			return nil, replayErr
+		}
+	}
+	return lots, nil
+}
+
+func zeroHoldingForCostLots(item holding.Holding) holding.Holding {
+	base := item
+	zeroQty := "0.00000000"
+	base.Quantity = &zeroQty
+	base.CostAmount = decimalPtr(decimal.Zero, 4)
+	base.MarketValue = "0.0000"
+	base.Source = "transaction_rebuild"
+	return base
+}
+
+func holdingCostLotsFromBase(base holding.Holding) []holdingCostLot {
+	qty, ok := parseOptionalPositive(base.Quantity)
+	cost := optionalDecimal(base.CostAmount)
+	if !ok || !qty.IsPositive() || !cost.IsPositive() {
+		return []holdingCostLot{}
+	}
+	source := defaultString(base.Source, "base")
+	return []holdingCostLot{{Quantity: qty, Cost: cost, OriginalQuantity: qty, Source: source, Date: "-", Sequence: 0}}
+}
+
+func replayHoldingTransactionWithLots(result holding.Holding, lots []holdingCostLot, item txdomain.Transaction) (holding.Holding, []holdingCostLot, error) {
+	amount := mustDecimal(item.Amount)
+	fee := mustDecimal(item.Fee)
+	switch item.TxType {
+	case "buy":
+		result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
+		cost := amount.Add(fee)
+		result.CostAmount = decimalPtr(optionalDecimal(result.CostAmount).Add(cost), 4)
+		result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
+		setTransactionLatestPrice(&result, item.Price)
+		result.Status = "holding"
+		lots = appendTransactionCostLot(lots, item, cost)
+	case "sell":
+		if item.Quantity == nil {
+			return holding.Holding{}, nil, transactionReplayInvalidError(item, "卖出交易缺少数量，无法重放持仓")
+		}
+		oldQty := optionalDecimal(result.Quantity)
+		sellQty := optionalDecimal(item.Quantity)
+		if !oldQty.IsPositive() || sellQty.GreaterThan(oldQty) {
+			return holding.Holding{}, nil, transactionReplayInvalidError(item, fmt.Sprintf("卖出数量 %s 超过可用持仓 %s，无法重放持仓", sellQty.StringFixed(8), oldQty.StringFixed(8)))
+		}
+		oldCost := optionalDecimal(result.CostAmount)
+		oldMarket := mustDecimal(result.MarketValue)
+		remainingQty := oldQty.Sub(sellQty)
+		if result.CostAmount != nil && oldCost.IsPositive() {
+			nextLots, soldCost, ok := consumeHIFOCostLots(lots, sellQty)
+			if !ok {
+				soldCost = oldCost.Mul(sellQty).Div(oldQty)
+				nextLots = aggregateCostLotAfterFallback(remainingQty, oldCost.Sub(soldCost), len(lots)+1)
+			}
+			lots = nextLots
+			result.CostAmount = decimalPtr(oldCost.Sub(soldCost), 4)
+		}
+		result.Quantity = decimalPtr(remainingQty, 8)
+		result.MarketValue = oldMarket.Mul(remainingQty).Div(oldQty).StringFixed(4)
+		setTransactionLatestPrice(&result, item.Price)
+		if remainingQty.IsZero() {
+			result.Status = "cleared"
+		}
+	case "dividend":
+		if isShareChangingDividendType(item.DividendType) {
+			result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
+			result.CostAmount = decimalPtr(optionalDecimal(result.CostAmount).Add(amount), 4)
+			result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
+			setTransactionLatestPrice(&result, item.Price)
+			result.Status = "holding"
+			lots = appendTransactionCostLot(lots, item, amount)
+		}
+	}
+	updateFloatingAndReturn(&result)
+	return result, lots, nil
+}
+
+func appendTransactionCostLot(lots []holdingCostLot, item txdomain.Transaction, cost decimal.Decimal) []holdingCostLot {
+	qty, ok := parseOptionalPositive(item.Quantity)
+	if !ok || !qty.IsPositive() || !cost.IsPositive() {
+		return lots
+	}
+	source := item.TxType
+	if item.TxType == "dividend" && isShareChangingDividendType(item.DividendType) {
+		if item.DividendType == "share_increase" {
+			source = "dividend_share_increase"
+		} else {
+			source = "dividend_reinvest"
+		}
+	}
+	return append(lots, holdingCostLot{
+		Quantity: qty, Cost: cost, OriginalQuantity: qty,
+		Source: source, TransactionID: item.ID, Date: item.TxDate,
+		Sequence: len(lots) + 1,
+	})
+}
+
+func consumeHIFOCostLots(lots []holdingCostLot, sellQty decimal.Decimal) ([]holdingCostLot, decimal.Decimal, bool) {
+	if !sellQty.IsPositive() {
+		return lots, decimal.Zero, true
+	}
+	next := make([]holdingCostLot, len(lots))
+	copy(next, lots)
+	indexes := make([]int, 0, len(next))
+	available := decimal.Zero
+	for index, lot := range next {
+		if lot.Quantity.IsPositive() && lot.Cost.IsPositive() {
+			indexes = append(indexes, index)
+			available = available.Add(lot.Quantity)
+		}
+	}
+	if sellQty.GreaterThan(available) {
+		return lots, decimal.Zero, false
+	}
+	sort.SliceStable(indexes, func(i, j int) bool {
+		left := next[indexes[i]]
+		right := next[indexes[j]]
+		leftPriority := costLotPriority(left.Source)
+		rightPriority := costLotPriority(right.Source)
+		if leftPriority != rightPriority {
+			return leftPriority < rightPriority
+		}
+		leftUnit := left.Cost.Div(left.Quantity)
+		rightUnit := right.Cost.Div(right.Quantity)
+		if !leftUnit.Equal(rightUnit) {
+			return leftUnit.GreaterThan(rightUnit)
+		}
+		return left.Sequence < right.Sequence
+	})
+
+	remainingSellQty := sellQty
+	soldCost := decimal.Zero
+	for _, index := range indexes {
+		if remainingSellQty.IsZero() {
+			break
+		}
+		lot := next[index]
+		takeQty := minDecimal(remainingSellQty, lot.Quantity)
+		takeCost := lot.Cost
+		if takeQty.LessThan(lot.Quantity) {
+			takeCost = lot.Cost.Mul(takeQty).Div(lot.Quantity)
+		}
+		next[index].Quantity = lot.Quantity.Sub(takeQty)
+		next[index].Cost = lot.Cost.Sub(takeCost)
+		soldCost = soldCost.Add(takeCost)
+		remainingSellQty = remainingSellQty.Sub(takeQty)
+	}
+	if !remainingSellQty.IsZero() {
+		return lots, decimal.Zero, false
+	}
+	compacted := make([]holdingCostLot, 0, len(next))
+	for _, lot := range next {
+		if lot.Quantity.IsPositive() && lot.Cost.IsPositive() {
+			compacted = append(compacted, lot)
+		}
+	}
+	return compacted, soldCost, true
+}
+
+func aggregateCostLotAfterFallback(quantity decimal.Decimal, cost decimal.Decimal, sequence int) []holdingCostLot {
+	if !quantity.IsPositive() || !cost.IsPositive() {
+		return []holdingCostLot{}
+	}
+	return []holdingCostLot{{Quantity: quantity, Cost: cost, OriginalQuantity: quantity, Source: "fallback_average", Date: "-", Sequence: sequence}}
+}
+
+func costLotPriority(source string) int {
+	switch source {
+	case "dividend_reinvest", "dividend_share_increase":
+		return 3
+	default:
+		return 1
+	}
+}
+
+func minDecimal(left decimal.Decimal, right decimal.Decimal) decimal.Decimal {
+	if left.LessThan(right) {
+		return left
+	}
+	return right
 }
 
 func transactionReplayInvalidError(item txdomain.Transaction, message string) error {
@@ -967,7 +1172,7 @@ func (s TransactionService) replayAccountCashEventsAfterAnchor(ctx context.Conte
 		case "sell":
 			result = result.Add(amount).Sub(fee)
 		case "dividend":
-			if item.DividendType != "reinvest" {
+			if !isShareChangingDividendType(item.DividendType) {
 				result = result.Add(amount)
 			}
 		case "interest":
@@ -1184,24 +1389,33 @@ func isSystemCashAsset(market string, code *string) bool {
 	return market == "system" && code != nil && *code == "CASH"
 }
 
+func isShareChangingDividendType(dividendType string) bool {
+	switch defaultString(dividendType, "cash") {
+	case "reinvest", "share_increase":
+		return true
+	default:
+		return false
+	}
+}
+
 func transactionInputAffectsHolding(input TransactionInput) bool {
-	return input.TxType == "buy" || input.TxType == "sell" || (input.TxType == "dividend" && defaultString(input.DividendType, "cash") == "reinvest")
+	return input.TxType == "buy" || input.TxType == "sell" || (input.TxType == "dividend" && isShareChangingDividendType(input.DividendType))
 }
 
 func transactionInputAffectsCash(input TransactionInput) bool {
 	if input.TxType == "dividend" {
-		return defaultString(input.DividendType, "cash") != "reinvest"
+		return !isShareChangingDividendType(input.DividendType)
 	}
 	return input.TxType == "buy" || input.TxType == "sell" || input.TxType == "interest" || input.TxType == "fee"
 }
 
 func transactionAffectsHolding(item txdomain.Transaction) bool {
-	return item.TxType == "buy" || item.TxType == "sell" || (item.TxType == "dividend" && item.DividendType == "reinvest")
+	return item.TxType == "buy" || item.TxType == "sell" || (item.TxType == "dividend" && isShareChangingDividendType(item.DividendType))
 }
 
 func transactionItemAffectsCash(item txdomain.Transaction) bool {
 	if item.TxType == "dividend" {
-		return item.DividendType != "reinvest"
+		return !isShareChangingDividendType(item.DividendType)
 	}
 	return item.TxType == "buy" || item.TxType == "sell" || item.TxType == "interest" || item.TxType == "fee"
 }

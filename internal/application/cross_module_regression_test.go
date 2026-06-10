@@ -4165,7 +4165,7 @@ END`).Error; err != nil {
 	}
 }
 
-func TestAccountIdentityUpdateAfterBusinessReferenceIsRejected(t *testing.T) {
+func TestAccountIdentityUpdateAfterBusinessReferenceIsAllowedAndAudited(t *testing.T) {
 	db := newCrossModuleTestDB(t)
 	ctx := context.Background()
 	scope := seedAccountScope(t, db)
@@ -4186,28 +4186,25 @@ func TestAccountIdentityUpdateAfterBusinessReferenceIsRejected(t *testing.T) {
 		repository.NewHoldingRepository(db),
 	)
 
-	_, err := service.Update(ctx, scope.Account.ID, AccountInput{
+	updated, err := service.Update(ctx, scope.Account.ID, AccountInput{
 		OwnerID: ownerItem.ID, ChannelID: channelItem.ID, Name: scope.Account.Name,
 		AccountType: scope.Account.AccountType, Currency: scope.Account.Currency,
 	})
-
-	if err == nil {
-		t.Fatalf("account identity update after setup reference should fail")
-	}
-	apiErr, ok := err.(apierrors.APIError)
-	if !ok || apiErr.Code != "ACCOUNT_IDENTITY_LOCKED" {
-		t.Fatalf("error = %v, want ACCOUNT_IDENTITY_LOCKED", err)
-	}
-
-	updated, err := service.Update(ctx, scope.Account.ID, AccountInput{
-		OwnerID: scope.Owner.ID, ChannelID: scope.Channel.ID, Name: "renamed after setup",
-		AccountType: scope.Account.AccountType, Currency: scope.Account.Currency,
-	})
 	if err != nil {
-		t.Fatalf("name-only update should remain allowed: %v", err)
+		t.Fatalf("account identity update after setup reference should be allowed: %v", err)
 	}
-	if updated.Name != "renamed after setup" {
-		t.Fatalf("updated name = %s, want renamed after setup", updated.Name)
+	if updated.OwnerID != ownerItem.ID || updated.ChannelID != channelItem.ID {
+		t.Fatalf("updated identity = owner %d channel %d, want owner %d channel %d", updated.OwnerID, updated.ChannelID, ownerItem.ID, channelItem.ID)
+	}
+
+	var count int64
+	if err := db.Model(&auditdomain.Log{}).
+		Where("entity_type = ? AND entity_id = ? AND action = ?", "account", scope.Account.ID, "account_updated").
+		Count(&count).Error; err != nil {
+		t.Fatalf("count account update audit: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("account update audit count = %d, want 1", count)
 	}
 }
 
@@ -4322,6 +4319,80 @@ func TestVoidEarlierBuyReplaysLaterTransactionsAndCash(t *testing.T) {
 	}
 	if cash.MarketValue != "800.0000" {
 		t.Fatalf("cash market value = %s, want 800.0000", cash.MarketValue)
+	}
+}
+
+func TestSellUsesHIFOCostLotsForRemainingCostAndRealizedPNL(t *testing.T) {
+	db := newCrossModuleTestDB(t)
+	ctx := context.Background()
+	scope := seedAccountScope(t, db)
+	_, setupItem := seedConfirmedSetup(t, db, scope.Account.ID)
+	setupItem.CashBalance = "20000.0000"
+	if err := db.Save(&setupItem).Error; err != nil {
+		t.Fatalf("seed setup cash anchor: %v", err)
+	}
+	seedCashHolding(t, db, scope.Account.ID, scope.CashAsset.ID, "20000.0000")
+	stock := seedStockAsset(t, db)
+	service := NewTransactionService(repository.NewTransactionRepository(db))
+	firstBuy, err := service.CreateTransaction(ctx, TransactionInput{
+		TxType: "buy", AccountID: scope.Account.ID, AssetID: stock.ID, TxDate: "2026-01-02",
+		Currency: "CNY", ExchangeRate: "1", Amount: "3000.0000", Fee: "0.0000",
+		Quantity: stringPtr("300.00000000"), Price: stringPtr("10.00000000"), Reason: "first buy",
+	})
+	if err != nil {
+		t.Fatalf("create first buy: %v", err)
+	}
+	if _, err := service.CreateTransaction(ctx, TransactionInput{
+		TxType: "buy", AccountID: scope.Account.ID, AssetID: stock.ID, TxDate: "2026-01-03",
+		Currency: "CNY", ExchangeRate: "1", Amount: "4000.0000", Fee: "0.0000",
+		Quantity: stringPtr("200.00000000"), Price: stringPtr("20.00000000"), Reason: "second buy",
+	}); err != nil {
+		t.Fatalf("create second buy: %v", err)
+	}
+	if _, err := service.CreateTransaction(ctx, TransactionInput{
+		TxType: "buy", AccountID: scope.Account.ID, AssetID: stock.ID, TxDate: "2026-01-04",
+		Currency: "CNY", ExchangeRate: "1", Amount: "3000.0000", Fee: "0.0000",
+		Quantity: stringPtr("100.00000000"), Price: stringPtr("30.00000000"), Reason: "third buy",
+	}); err != nil {
+		t.Fatalf("create third buy: %v", err)
+	}
+
+	sell, err := service.CreateTransaction(ctx, TransactionInput{
+		TxType: "sell", AccountID: scope.Account.ID, AssetID: stock.ID, TxDate: "2026-01-05",
+		Currency: "CNY", ExchangeRate: "1", Amount: "8000.0000", Fee: "0.0000",
+		Quantity: stringPtr("200.00000000"), Price: stringPtr("40.00000000"), Reason: "sell high cost lots first",
+	})
+
+	if err != nil {
+		t.Fatalf("create sell: %v", err)
+	}
+	if sell.Holding == nil {
+		t.Fatalf("sell result holding is nil")
+	}
+	if sell.Holding.CostAmount == nil || *sell.Holding.CostAmount != "5000.0000" {
+		t.Fatalf("remaining holding cost = %v, want 5000.0000 after consuming 100@30 and 100@20", sell.Holding.CostAmount)
+	}
+	var sellTx txdomain.Transaction
+	if err := db.First(&sellTx, sell.TransactionID).Error; err != nil {
+		t.Fatalf("reload sell transaction: %v", err)
+	}
+	if sellTx.CostAmount == nil || *sellTx.CostAmount != "5000.0000" {
+		t.Fatalf("sell cost amount = %v, want 5000.0000", sellTx.CostAmount)
+	}
+	if sellTx.RealizedPNL == nil || *sellTx.RealizedPNL != "3000.0000" {
+		t.Fatalf("sell realized pnl = %v, want 3000.0000", sellTx.RealizedPNL)
+	}
+
+	if _, err := service.VoidTransaction(ctx, firstBuy.TransactionID, VoidInput{VoidReason: "first buy duplicated"}); err != nil {
+		t.Fatalf("void first buy should replay later buy/sell with HIFO: %v", err)
+	}
+	var reloaded holding.Holding
+	if err := db.Where("account_id = ? AND asset_id = ? AND status = ?", scope.Account.ID, stock.ID, "holding").
+		First(&reloaded).Error; err != nil {
+		t.Fatalf("reload holding after replay: %v", err)
+	}
+	if reloaded.CostAmount == nil || *reloaded.CostAmount != "2000.0000" {
+		t.Fatalf("replayed remaining cost = %v, want 2000.0000 after voiding first buy and consuming HIFO lots", reloaded.CostAmount)
 	}
 }
 

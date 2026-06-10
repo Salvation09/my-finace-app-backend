@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"my-finace-app-backend/internal/config"
 	"my-finace-app-backend/internal/pkg/response"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -24,7 +26,9 @@ func (h HealthHandler) Check(c *gin.Context) {
 		return
 	}
 
-	if err := sqlDB.Ping(); err != nil {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	if err := sqlDB.PingContext(ctx); err != nil {
 		response.Error(c, 500, err)
 		return
 	}

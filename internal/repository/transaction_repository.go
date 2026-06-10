@@ -49,6 +49,10 @@ func NewTransactionRepository(db *gorm.DB) TransactionRepository {
 	return TransactionRepository{db: db}
 }
 
+func (r TransactionRepository) IsZero() bool {
+	return r.db == nil
+}
+
 func (r TransactionRepository) Transaction(ctx context.Context, fn func(tx TransactionRepository) error) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return fn(TransactionRepository{db: tx})

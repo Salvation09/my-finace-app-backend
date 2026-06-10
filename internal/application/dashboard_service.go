@@ -50,6 +50,8 @@ type DashboardSeriesItem struct {
 	Status                  string `json:"status"`
 	Value                   string `json:"value"`
 	DataComplete            bool   `json:"data_complete"`
+	PeriodStartAssets       string `json:"period_start_assets,omitempty"`
+	ReturnRate              string `json:"return_rate,omitempty"`
 	BookAmount              string `json:"book_amount,omitempty"`
 	EstimatedAmount         string `json:"estimated_amount,omitempty"`
 	MyEquityBookAmount      string `json:"my_equity_book_amount,omitempty"`
@@ -297,6 +299,14 @@ func (s DashboardService) Timeseries(ctx context.Context, metric string, periodV
 		return ListResult[DashboardSeriesItem]{}, err
 	}
 	startDate, hasStartDate := dashboardPeriodStartDate(period, time.Now())
+	periodStartAssets := ""
+	periodStartComplete := false
+	if metric == "investment_profit" && hasStartDate {
+		periodStartAssets, periodStartComplete, err = s.dashboardPeriodStartingAssets(ctx, period, startDate)
+		if err != nil {
+			return ListResult[DashboardSeriesItem]{}, err
+		}
+	}
 	items, err := s.dashboard.ListSnapshots(ctx, onlyConfirmed)
 	if err != nil {
 		return ListResult[DashboardSeriesItem]{}, err
@@ -309,6 +319,8 @@ func (s DashboardService) Timeseries(ctx context.Context, metric string, periodV
 		}
 		value := item.TotalAssets
 		dataComplete := true
+		startAssets := ""
+		returnRate := ""
 		switch metric {
 		case "", "total_assets":
 			value = item.TotalAssets
@@ -317,29 +329,47 @@ func (s DashboardService) Timeseries(ctx context.Context, metric string, periodV
 		case "family_trust":
 			value = item.FamilyTrustAmount
 		case "investment_profit":
-			snapshotYear, parseErr := snapshotYear(item.SnapshotDate)
-			if parseErr != nil {
-				return ListResult[DashboardSeriesItem]{}, apierrors.New("SNAPSHOT_DATE_INVALID", "快照日期非法")
+			if hasStartDate {
+				externalIn, err := s.dashboard.SumCapitalFlows(ctx, startDate, item.SnapshotDate, "external_in")
+				if err != nil {
+					return ListResult[DashboardSeriesItem]{}, err
+				}
+				externalOut, err := s.dashboard.SumCapitalFlows(ctx, startDate, item.SnapshotDate, "external_out")
+				if err != nil {
+					return ListResult[DashboardSeriesItem]{}, err
+				}
+				value, dataComplete = calculateInvestmentProfitAtSnapshot(item.TotalAssets, periodStartAssets, externalIn, externalOut)
+				dataComplete = dataComplete && periodStartComplete
+				startAssets = periodStartAssets
+				returnRate = calculateDashboardReturnRate(value, periodStartAssets)
+			} else {
+				snapshotYear, parseErr := snapshotYear(item.SnapshotDate)
+				if parseErr != nil {
+					return ListResult[DashboardSeriesItem]{}, apierrors.New("SNAPSHOT_DATE_INVALID", "快照日期非法")
+				}
+				yearStart := fmt.Sprintf("%04d-01-01", snapshotYear)
+				beginning, err := s.beginningAssets(ctx, snapshotYear)
+				if err != nil {
+					return ListResult[DashboardSeriesItem]{}, err
+				}
+				externalIn, err := s.dashboard.SumCapitalFlows(ctx, yearStart, item.SnapshotDate, "external_in")
+				if err != nil {
+					return ListResult[DashboardSeriesItem]{}, err
+				}
+				externalOut, err := s.dashboard.SumCapitalFlows(ctx, yearStart, item.SnapshotDate, "external_out")
+				if err != nil {
+					return ListResult[DashboardSeriesItem]{}, err
+				}
+				value, dataComplete = calculateInvestmentProfitAtSnapshot(item.TotalAssets, beginning, externalIn, externalOut)
+				startAssets = beginning
+				returnRate = calculateDashboardReturnRate(value, beginning)
 			}
-			yearStart := fmt.Sprintf("%04d-01-01", snapshotYear)
-			beginning, err := s.beginningAssets(ctx, snapshotYear)
-			if err != nil {
-				return ListResult[DashboardSeriesItem]{}, err
-			}
-			externalIn, err := s.dashboard.SumCapitalFlows(ctx, yearStart, item.SnapshotDate, "external_in")
-			if err != nil {
-				return ListResult[DashboardSeriesItem]{}, err
-			}
-			externalOut, err := s.dashboard.SumCapitalFlows(ctx, yearStart, item.SnapshotDate, "external_out")
-			if err != nil {
-				return ListResult[DashboardSeriesItem]{}, err
-			}
-			value, dataComplete = calculateInvestmentProfitAtSnapshot(item.TotalAssets, beginning, externalIn, externalOut)
 		default:
 			return ListResult[DashboardSeriesItem]{}, apierrors.New("DASHBOARD_METRIC_INVALID", "看板曲线指标非法")
 		}
 		result = append(result, DashboardSeriesItem{
 			SnapshotID: item.ID, SnapshotDate: item.SnapshotDate, Status: item.Status, Value: mustDecimal(defaultString(value, "0")).StringFixed(4), DataComplete: dataComplete,
+			PeriodStartAssets: startAssets, ReturnRate: returnRate,
 			BookAmount: item.MyEquityBookAmount, EstimatedAmount: item.MyEquityEstimatedAmount,
 			MyEquityBookAmount: item.MyEquityBookAmount, MyEquityEstimatedAmount: item.MyEquityEstimatedAmount,
 		})
@@ -855,6 +885,14 @@ func calculateReturnRate(profit string, principal string) *string {
 	return &result
 }
 
+func calculateDashboardReturnRate(profit string, principal string) string {
+	result := calculateReturnRate(profit, principal)
+	if result == nil {
+		return ""
+	}
+	return *result
+}
+
 func estimateDashboardEquity(bookAmount string, settlement *settlementdomain.AnnualSettlement) dashboardEquityEstimate {
 	book := mustDecimal(defaultString(bookAmount, "0"))
 	result := dashboardEquityEstimate{
@@ -1014,7 +1052,7 @@ func validateDashboardPeriod(value string) (string, error) {
 		return "ytd", nil
 	}
 	switch period {
-	case "ytd", "1y", "all":
+	case "week", "month", "quarter", "year", "ytd", "1y", "all":
 		return period, nil
 	default:
 		return "", apierrors.New("DASHBOARD_PERIOD_INVALID", "看板周期非法")
@@ -1077,6 +1115,32 @@ func (s DashboardService) beginningAssets(ctx context.Context, year int) (string
 		return mustDecimal(defaultString(amount, "0")).StringFixed(4), nil
 	}
 	return "0.0000", nil
+}
+
+func (s DashboardService) dashboardPeriodStartingAssets(ctx context.Context, period string, startDate string) (string, bool, error) {
+	if period == "year" || period == "ytd" {
+		year, err := snapshotYear(startDate)
+		if err != nil {
+			return "", false, apierrors.New("DATE_INVALID", "周期开始日期非法")
+		}
+		assets, err := s.beginningAssets(ctx, year)
+		if err != nil {
+			return "", false, err
+		}
+		return assets, mustDecimal(defaultString(assets, "0")).IsPositive(), nil
+	}
+
+	items, err := s.dashboard.ListSnapshots(ctx, false)
+	if err != nil {
+		return "", false, err
+	}
+	boundaryDate, err := previousDate(startDate)
+	if err != nil {
+		return "", false, err
+	}
+	pick := pickMonthlyBoundarySnapshot(items, boundaryDate, boundaryDate)
+	complete := pick.complete && mustDecimal(defaultString(pick.assets, "0")).IsPositive()
+	return pick.assets, complete, nil
 }
 
 func (s DashboardService) monthAssets(ctx context.Context, startDate string, endDate string) (string, string, bool, error) {
@@ -1280,6 +1344,19 @@ func monthRange(period string) (string, string) {
 
 func dashboardPeriodStartDate(period string, today time.Time) (string, bool) {
 	switch period {
+	case "week":
+		offset := int(today.Weekday() - time.Monday)
+		if offset < 0 {
+			offset += 7
+		}
+		return today.AddDate(0, 0, -offset).Format("2006-01-02"), true
+	case "month":
+		return time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, today.Location()).Format("2006-01-02"), true
+	case "quarter":
+		quarterStartMonth := time.Month(((int(today.Month())-1)/3)*3 + 1)
+		return time.Date(today.Year(), quarterStartMonth, 1, 0, 0, 0, 0, today.Location()).Format("2006-01-02"), true
+	case "year":
+		return fmt.Sprintf("%04d-01-01", today.Year()), true
 	case "ytd":
 		return fmt.Sprintf("%04d-01-01", today.Year()), true
 	case "1y":

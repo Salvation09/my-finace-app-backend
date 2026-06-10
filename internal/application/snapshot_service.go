@@ -616,46 +616,13 @@ func (s SnapshotService) replayHoldingTransactionsUntil(ctx context.Context, tx 
 		return holding.Holding{}, err
 	}
 	result := base
+	lots := holdingCostLotsFromBase(base)
 	for _, item := range items {
-		amount := mustDecimal(item.Amount)
-		switch item.TxType {
-		case "buy":
-			result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
-			cost := optionalDecimal(result.CostAmount).Add(amount).Add(mustDecimal(item.Fee))
-			result.CostAmount = decimalPtr(cost, 4)
-			result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
-			result.Status = "holding"
-		case "sell":
-			if item.Quantity == nil {
-				return holding.Holding{}, transactionReplayInvalidError(item, "卖出交易缺少数量，无法重放持仓")
-			}
-			oldQty := optionalDecimal(result.Quantity)
-			sellQty := optionalDecimal(item.Quantity)
-			if !oldQty.IsPositive() || sellQty.GreaterThan(oldQty) {
-				return holding.Holding{}, transactionReplayInvalidError(item, "卖出数量 "+sellQty.StringFixed(8)+" 超过可用持仓 "+oldQty.StringFixed(8)+"，无法重放持仓")
-			}
-			oldCost := optionalDecimal(result.CostAmount)
-			oldMarket := mustDecimal(result.MarketValue)
-			if result.CostAmount != nil && oldCost.IsPositive() {
-				soldCost := oldCost.Mul(sellQty).Div(oldQty)
-				result.CostAmount = decimalPtr(oldCost.Sub(soldCost), 4)
-			}
-			remainingQty := oldQty.Sub(sellQty)
-			result.Quantity = decimalPtr(remainingQty, 8)
-			result.MarketValue = oldMarket.Mul(remainingQty).Div(oldQty).StringFixed(4)
-			if remainingQty.IsZero() {
-				result.Status = "cleared"
-			}
-		case "dividend":
-			if item.DividendType == "reinvest" {
-				result.Quantity = addOptionalDecimal(result.Quantity, item.Quantity, 8)
-				cost := optionalDecimal(result.CostAmount).Add(amount)
-				result.CostAmount = decimalPtr(cost, 4)
-				result.MarketValue = mustDecimal(result.MarketValue).Add(amount).StringFixed(4)
-				result.Status = "holding"
-			}
+		var replayErr error
+		result, lots, replayErr = replayHoldingTransactionWithLots(result, lots, item)
+		if replayErr != nil {
+			return holding.Holding{}, replayErr
 		}
-		updateFloatingAndReturn(&result)
 	}
 	if result.Quantity != nil && optionalDecimal(result.Quantity).IsZero() && mustDecimal(result.MarketValue).IsZero() {
 		result.Status = "cleared"

@@ -26,6 +26,7 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 	assetRepo := repository.NewAssetRepository(db)
 	tagRepo := repository.NewTagRepository(db)
 	holdingRepo := repository.NewHoldingRepository(db)
+	priceQuoteRepo := repository.NewPriceQuoteRepository(db)
 	setupRepo := repository.NewSetupRepository(db)
 	transactionRepo := repository.NewTransactionRepository(db)
 	correctionRepo := repository.NewCorrectionRepository(db)
@@ -35,10 +36,11 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 
 	ownerHandler := handler.NewOwnerHandler(application.NewOwnerService(ownerRepo))
 	channelHandler := handler.NewChannelHandler(application.NewChannelService(channelRepo))
-	accountHandler := handler.NewAccountHandler(application.NewAccountService(accountRepo, ownerRepo, channelRepo, assetRepo, holdingRepo))
+	accountHandler := handler.NewAccountHandler(application.NewAccountService(accountRepo, ownerRepo, channelRepo, assetRepo, holdingRepo, transactionRepo))
 	assetHandler := handler.NewAssetHandler(application.NewAssetService(assetRepo))
 	tagHandler := handler.NewTagHandler(application.NewTagService(tagRepo))
-	holdingHandler := handler.NewHoldingHandler(application.NewHoldingService(holdingRepo, accountRepo, assetRepo, tagRepo))
+	holdingHandler := handler.NewHoldingHandler(application.NewHoldingService(holdingRepo, accountRepo, assetRepo, tagRepo, transactionRepo))
+	priceQuoteHandler := handler.NewPriceQuoteHandler(application.NewPriceQuoteService(priceQuoteRepo, assetRepo, holdingRepo))
 	setupHandler := handler.NewSetupHandler(application.NewSetupService(setupRepo))
 	transactionHandler := handler.NewTransactionHandler(application.NewTransactionService(transactionRepo))
 	correctionHandler := handler.NewCorrectionHandler(application.NewCorrectionService(correctionRepo))
@@ -84,11 +86,15 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 
 		api.GET("/holdings", holdingHandler.List)
 		api.POST("/holdings", holdingHandler.Create)
+		api.GET("/holdings/:id/performance", holdingHandler.Performance)
 		api.GET("/holdings/:id", holdingHandler.Get)
 		api.PUT("/holdings/:id", holdingHandler.Update)
 		api.POST("/holdings/:id/clear", func(c *gin.Context) { holdingHandler.SetStatus(c, "cleared") })
 		api.POST("/holdings/:id/archive", func(c *gin.Context) { holdingHandler.SetStatus(c, "archived") })
 		api.POST("/holdings/:id/reactivate", func(c *gin.Context) { holdingHandler.SetStatus(c, "holding") })
+
+		api.GET("/price-quotes", priceQuoteHandler.List)
+		api.POST("/price-quotes", priceQuoteHandler.Create)
 
 		api.GET("/setup/batches/current", setupHandler.CurrentBatch)
 		api.POST("/setup/batches/:batchId/accounts", setupHandler.CreateAccountItem)

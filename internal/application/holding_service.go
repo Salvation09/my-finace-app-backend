@@ -37,10 +37,11 @@ type HoldingView struct {
 }
 
 type HoldingService struct {
-	holdings repository.HoldingRepository
-	accounts repository.AccountRepository
-	assets   repository.AssetRepository
-	tags     repository.TagRepository
+	holdings     repository.HoldingRepository
+	accounts     repository.AccountRepository
+	assets       repository.AssetRepository
+	tags         repository.TagRepository
+	transactions repository.TransactionRepository
 }
 
 func NewHoldingService(
@@ -48,8 +49,13 @@ func NewHoldingService(
 	accounts repository.AccountRepository,
 	assets repository.AssetRepository,
 	tags repository.TagRepository,
+	transactions ...repository.TransactionRepository,
 ) HoldingService {
-	return HoldingService{holdings: holdings, accounts: accounts, assets: assets, tags: tags}
+	var transactionRepo repository.TransactionRepository
+	if len(transactions) > 0 {
+		transactionRepo = transactions[0]
+	}
+	return HoldingService{holdings: holdings, accounts: accounts, assets: assets, tags: tags, transactions: transactionRepo}
 }
 
 func (s HoldingService) List(ctx context.Context, filters repository.HoldingFilters) (ListResult[HoldingView], error) {

@@ -2,9 +2,12 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"my-finace-app-backend/internal/domain/account"
+	txdomain "my-finace-app-backend/internal/domain/transaction"
 	apierrors "my-finace-app-backend/internal/pkg/errors"
 	"my-finace-app-backend/internal/repository"
 
@@ -31,8 +34,10 @@ type AccountView struct {
 	Currency         string `json:"currency"`
 	Status           string `json:"status"`
 	Remark           string `json:"remark"`
+	UpdatedAt        string `json:"updated_at"`
 	TotalMarketValue string `json:"total_market_value"`
 	CashMarketValue  string `json:"cash_market_value"`
+	CurrentYearPNL   string `json:"current_year_pnl"`
 	HoldingCount     int64  `json:"holding_count"`
 }
 
@@ -42,6 +47,7 @@ type AccountService struct {
 	channels repository.ChannelRepository
 	assets   repository.AssetRepository
 	holdings repository.HoldingRepository
+	txRepo   repository.TransactionRepository
 }
 
 func NewAccountService(
@@ -50,8 +56,13 @@ func NewAccountService(
 	channels repository.ChannelRepository,
 	assets repository.AssetRepository,
 	holdings repository.HoldingRepository,
+	txRepo ...repository.TransactionRepository,
 ) AccountService {
-	return AccountService{accounts: accounts, owners: owners, channels: channels, assets: assets, holdings: holdings}
+	service := AccountService{accounts: accounts, owners: owners, channels: channels, assets: assets, holdings: holdings}
+	if len(txRepo) > 0 {
+		service.txRepo = txRepo[0]
+	}
+	return service
 }
 
 func (s AccountService) List(ctx context.Context, filters repository.AccountFilters) (ListResult[AccountView], error) {
@@ -120,15 +131,6 @@ func (s AccountService) Update(ctx context.Context, id uint64, input AccountInpu
 		return account.Account{}, apierrors.New("ACCOUNT_INVALID", "账户名称和类型必填")
 	}
 	normalizedCurrency := defaultString(input.Currency, "CNY")
-	if accountIdentityChanged(item, input, normalizedCurrency) {
-		locked, err := s.accounts.HasBusinessReferences(ctx, id)
-		if err != nil {
-			return account.Account{}, err
-		}
-		if locked {
-			return account.Account{}, apierrors.New("ACCOUNT_IDENTITY_LOCKED", "账户已有业务记录，只允许修改名称和备注")
-		}
-	}
 	item.OwnerID = input.OwnerID
 	item.ChannelID = input.ChannelID
 	item.Name = name
@@ -144,13 +146,6 @@ func (s AccountService) Update(ctx context.Context, id uint64, input AccountInpu
 		return account.Account{}, err
 	}
 	return item, nil
-}
-
-func accountIdentityChanged(item account.Account, input AccountInput, normalizedCurrency string) bool {
-	return item.OwnerID != input.OwnerID ||
-		item.ChannelID != input.ChannelID ||
-		item.AccountType != input.AccountType ||
-		item.Currency != normalizedCurrency
 }
 
 func (s AccountService) SetStatus(ctx context.Context, id uint64, status string) (account.Account, error) {
@@ -210,10 +205,54 @@ func (s AccountService) buildView(ctx context.Context, item account.Account) (Ac
 			cash = cash.Add(value)
 		}
 	}
+	currentYearPNL := decimal.Zero
+	if !s.txRepo.IsZero() {
+		year := time.Now().Year()
+		transactions, err := s.txRepo.ListTransactions(ctx, repository.TransactionFilters{
+			AccountID: fmt.Sprintf("%d", item.ID),
+			Status:    "normal",
+			DateFrom:  fmt.Sprintf("%04d-01-01", year),
+			DateTo:    fmt.Sprintf("%04d-12-31", year),
+		})
+		if err != nil {
+			return AccountView{}, err
+		}
+		currentYearPNL = buildAccountCurrentYearPNL(transactions, year)
+	}
 	return AccountView{
 		ID: item.ID, OwnerID: item.OwnerID, OwnerName: ownerItem.Name, ChannelID: item.ChannelID,
 		ChannelName: channelItem.Name, Name: item.Name, AccountType: item.AccountType, Currency: item.Currency,
-		Status: item.Status, Remark: item.Remark, TotalMarketValue: total.StringFixed(4),
-		CashMarketValue: cash.StringFixed(4), HoldingCount: int64(len(holdings)),
+		Status: item.Status, Remark: item.Remark, UpdatedAt: item.UpdatedAt.Format(time.RFC3339), TotalMarketValue: total.StringFixed(4),
+		CashMarketValue: cash.StringFixed(4), CurrentYearPNL: currentYearPNL.StringFixed(4), HoldingCount: int64(len(holdings)),
 	}, nil
+}
+
+func buildAccountCurrentYearPNL(transactions []txdomain.Transaction, year int) decimal.Decimal {
+	yearPrefix := fmt.Sprintf("%04d-", year)
+	total := decimal.Zero
+	for _, item := range transactions {
+		if item.Status == "voided" || !strings.HasPrefix(item.TxDate, yearPrefix) {
+			continue
+		}
+		fee, _ := decimal.NewFromString(defaultString(item.Fee, "0"))
+		switch item.TxType {
+		case "sell":
+			total = total.Add(optionalDecimal(item.RealizedPNL))
+		case "dividend":
+			if !isShareChangingDividendType(item.DividendType) {
+				amount, _ := decimal.NewFromString(defaultString(item.Amount, "0"))
+				total = total.Add(amount).Sub(fee)
+			}
+		case "interest":
+			amount, _ := decimal.NewFromString(defaultString(item.Amount, "0"))
+			total = total.Add(amount).Sub(fee)
+		case "fee":
+			amount, _ := decimal.NewFromString(defaultString(item.Amount, "0"))
+			if amount.IsZero() {
+				amount = fee
+			}
+			total = total.Sub(amount)
+		}
+	}
+	return total
 }

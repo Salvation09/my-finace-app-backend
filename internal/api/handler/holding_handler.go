@@ -47,6 +47,19 @@ func (h HoldingHandler) Get(c *gin.Context) {
 	response.OK(c, result)
 }
 
+func (h HoldingHandler) Performance(c *gin.Context) {
+	id, ok := parseID(c)
+	if !ok {
+		return
+	}
+	result, err := h.service.Performance(c.Request.Context(), id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	response.OK(c, result)
+}
+
 func (h HoldingHandler) Create(c *gin.Context) {
 	var input application.HoldingInput
 	if !bindJSON(c, &input) {

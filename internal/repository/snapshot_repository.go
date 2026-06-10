@@ -23,6 +23,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+var shareChangingDividendTypes = []string{"reinvest", "share_increase"}
+
 type SnapshotFilters struct {
 	SnapshotType  string
 	Status        string
@@ -299,7 +301,7 @@ func (r SnapshotRepository) ListHistoricalHoldingIdentities(ctx context.Context,
 	if err := r.db.WithContext(ctx).Table("transactions AS t").
 		Select("t.holding_id AS holding_id, t.account_id, t.asset_id").
 		Where("t.status = ? AND t.tx_date <= ? AND t.holding_id IS NOT NULL", "normal", date).
-		Where("(t.tx_type IN ? OR (t.tx_type = ? AND t.dividend_type = ?))", []string{"buy", "sell"}, "dividend", "reinvest").
+		Where("(t.tx_type IN ? OR (t.tx_type = ? AND t.dividend_type IN ?))", []string{"buy", "sell"}, "dividend", shareChangingDividendTypes).
 		Find(&transactionRows).Error; err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"time"
 
 	"my-finace-app-backend/internal/config"
 	"my-finace-app-backend/internal/domain/account"
@@ -18,6 +19,7 @@ import (
 	"my-finace-app-backend/internal/domain/snapshot"
 	"my-finace-app-backend/internal/domain/tag"
 	"my-finace-app-backend/internal/domain/transaction"
+	"my-finace-app-backend/internal/domain/valuation"
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -26,10 +28,29 @@ import (
 func Open(cfg config.DatabaseConfig) (*gorm.DB, error) {
 	switch cfg.Driver {
 	case "mysql":
-		return gorm.Open(mysql.Open(cfg.DSN), &gorm.Config{})
+		db, err := gorm.Open(mysql.Open(cfg.DSN), &gorm.Config{})
+		if err != nil {
+			return nil, err
+		}
+		if err := configureConnectionPool(db); err != nil {
+			return nil, err
+		}
+		return db, nil
 	default:
 		return nil, fmt.Errorf("unsupported database driver %q", cfg.Driver)
 	}
+}
+
+func configureConnectionPool(db *gorm.DB) error {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	sqlDB.SetMaxOpenConns(20)
+	sqlDB.SetMaxIdleConns(10)
+	sqlDB.SetConnMaxIdleTime(10 * time.Minute)
+	sqlDB.SetConnMaxLifetime(45 * time.Minute)
+	return nil
 }
 
 func AutoMigrate(db *gorm.DB) error {
@@ -50,6 +71,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&setup.AccountItem{},
 		&transaction.Transaction{},
 		&transaction.CapitalFlow{},
+		&valuation.PriceQuote{},
 		&correction.Correction{},
 		&snapshot.Snapshot{},
 		&snapshot.SnapshotAccount{},

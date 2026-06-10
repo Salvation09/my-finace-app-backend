@@ -10,6 +10,7 @@ import (
 	"my-finace-app-backend/internal/domain/holding"
 	"my-finace-app-backend/internal/domain/snapshot"
 	txdomain "my-finace-app-backend/internal/domain/transaction"
+	"my-finace-app-backend/internal/domain/valuation"
 
 	"gorm.io/gorm"
 )
@@ -80,6 +81,7 @@ func (r AssetRepository) HasBusinessReferences(ctx context.Context, assetID uint
 		&txdomain.Transaction{},
 		&snapshot.SnapshotHolding{},
 		&correction.Correction{},
+		&valuation.PriceQuote{},
 	}
 	for _, model := range checks {
 		var count int64
