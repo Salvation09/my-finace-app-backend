@@ -11,6 +11,7 @@ import (
 	"my-finace-app-backend/internal/domain/channel"
 	"my-finace-app-backend/internal/domain/correction"
 	"my-finace-app-backend/internal/domain/dashboard"
+	"my-finace-app-backend/internal/domain/diary"
 	"my-finace-app-backend/internal/domain/equity"
 	"my-finace-app-backend/internal/domain/holding"
 	"my-finace-app-backend/internal/domain/owner"
@@ -72,6 +73,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&transaction.Transaction{},
 		&transaction.CapitalFlow{},
 		&valuation.PriceQuote{},
+		&valuation.QuoteSyncRun{},
+		&valuation.QuoteSyncItem{},
 		&correction.Correction{},
 		&snapshot.Snapshot{},
 		&snapshot.SnapshotAccount{},
@@ -85,6 +88,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&dashboard.TargetAllocation{},
 		&dashboard.ReviewNote{},
 		&dashboard.UserPreference{},
+		&diary.Entry{},
+		&diary.Attachment{},
 	); err != nil {
 		return err
 	}

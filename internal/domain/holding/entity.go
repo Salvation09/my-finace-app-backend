@@ -23,6 +23,8 @@ type Holding struct {
 	FloatingPNL       *string `gorm:"type:decimal(20,4)" json:"floating_pnl"`
 	ReturnRate        *string `gorm:"type:decimal(18,8)" json:"return_rate"`
 	LatestPrice       *string `gorm:"type:decimal(20,8)" json:"latest_price"`
+	LatestPriceDate   *string `gorm:"size:10" json:"latest_price_date"`
+	LatestPriceSource *string `gorm:"size:32" json:"latest_price_source"`
 	StrategyType      string  `gorm:"size:32" json:"strategy_type"`
 	Status            string  `gorm:"size:32;not null;default:holding;index" json:"status"`
 	ActiveKey         *string `gorm:"size:64;uniqueIndex:uk_holdings_active_key" json:"active_key"`

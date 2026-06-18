@@ -73,23 +73,9 @@ func (s PriceQuoteService) Create(ctx context.Context, input PriceQuoteInput) (P
 	warnings := []string{}
 
 	if err := s.priceQuotes.Transaction(ctx, func(tx repository.PriceQuoteRepository) error {
-		holdings, err := tx.ListActiveHoldingsByAsset(ctx, input.AssetID)
-		if err != nil {
-			return err
-		}
-		applied, skipped, err := applyPriceQuoteToHoldings(ctx, tx, holdings, price)
-		if err != nil {
-			return err
-		}
-		quote.AppliedHoldingCount = applied
-		quote.SkippedHoldingCount = skipped
-		if err := tx.Create(ctx, &quote); err != nil {
-			return mapRepositoryError(err, "", "")
-		}
-		if err := writeMasterDataAudit(ctx, tx, "price_quote", quote.ID, "price_quote_created", nil, quote, quote.Remark); err != nil {
-			return err
-		}
-		return nil
+		var err error
+		quote, err = createPriceQuoteWithRepository(ctx, tx, quote)
+		return err
 	}); err != nil {
 		return PriceQuoteCreateResult{}, err
 	}
@@ -100,7 +86,27 @@ func (s PriceQuoteService) Create(ctx context.Context, input PriceQuoteInput) (P
 	return PriceQuoteCreateResult{Quote: quote, Warnings: warnings}, nil
 }
 
-func applyPriceQuoteToHoldings(ctx context.Context, tx repository.PriceQuoteRepository, items []holding.Holding, priceValue string) (int, int, error) {
+func createPriceQuoteWithRepository(ctx context.Context, tx repository.PriceQuoteRepository, quote valuation.PriceQuote) (valuation.PriceQuote, error) {
+	holdings, err := tx.ListActiveHoldingsByAsset(ctx, quote.AssetID)
+	if err != nil {
+		return valuation.PriceQuote{}, err
+	}
+	applied, skipped, err := applyPriceQuoteToHoldings(ctx, tx, holdings, quote.Price, quote.QuoteDate, quote.Source)
+	if err != nil {
+		return valuation.PriceQuote{}, err
+	}
+	quote.AppliedHoldingCount = applied
+	quote.SkippedHoldingCount = skipped
+	if err := tx.Create(ctx, &quote); err != nil {
+		return valuation.PriceQuote{}, mapRepositoryError(err, "", "")
+	}
+	if err := writeMasterDataAudit(ctx, tx, "price_quote", quote.ID, "price_quote_created", nil, quote, quote.Remark); err != nil {
+		return valuation.PriceQuote{}, err
+	}
+	return quote, nil
+}
+
+func applyPriceQuoteToHoldings(ctx context.Context, tx repository.PriceQuoteRepository, items []holding.Holding, priceValue string, quoteDate string, source string) (int, int, error) {
 	price := mustDecimal(priceValue)
 	applied := 0
 	skipped := 0
@@ -115,6 +121,8 @@ func applyPriceQuoteToHoldings(ctx context.Context, tx repository.PriceQuoteRepo
 		nativeValue := quantity.Mul(price)
 		baseValue := nativeValue.Mul(exchangeRate)
 		item.LatestPrice = decimalPtr(price, 8)
+		item.LatestPriceDate = stringPointer(strings.TrimSpace(quoteDate))
+		item.LatestPriceSource = stringPointer(strings.TrimSpace(source))
 		item.MarketValueNative = decimalPtr(nativeValue, 4)
 		item.MarketValue = baseValue.StringFixed(4)
 		if item.CostAmountNative != nil {
@@ -133,4 +141,8 @@ func applyPriceQuoteToHoldings(ctx context.Context, tx repository.PriceQuoteRepo
 		applied++
 	}
 	return applied, skipped, nil
+}
+
+func stringPointer(value string) *string {
+	return &value
 }

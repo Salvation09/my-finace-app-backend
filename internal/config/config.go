@@ -3,12 +3,14 @@ package config
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 type Config struct {
-	App      AppConfig
-	HTTP     HTTPConfig
-	Database DatabaseConfig
+	App       AppConfig
+	HTTP      HTTPConfig
+	Database  DatabaseConfig
+	QuoteSync QuoteSyncConfig
 }
 
 type AppConfig struct {
@@ -30,6 +32,11 @@ type DatabaseConfig struct {
 	DSN    string
 }
 
+type QuoteSyncConfig struct {
+	Enabled       bool
+	ScheduleTimes []string
+}
+
 func Load() Config {
 	return Config{
 		App: AppConfig{
@@ -44,6 +51,10 @@ func Load() Config {
 			Driver: getEnv("DB_DRIVER", "mysql"),
 			DSN:    getEnv("DB_DSN", "myfinance:myfinance_dev@tcp(127.0.0.1:3306)/my_finance_app?charset=utf8mb4&parseTime=True&loc=Local"),
 		},
+		QuoteSync: QuoteSyncConfig{
+			Enabled:       getEnvBool("QUOTE_SYNC_ENABLED", true),
+			ScheduleTimes: getEnvList("QUOTE_SYNC_SCHEDULE_TIMES", []string{"08:00", "22:00"}),
+		},
 	}
 }
 
@@ -52,4 +63,31 @@ func getEnv(key string, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if value == "" {
+		return fallback
+	}
+	return value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+func getEnvList(key string, fallback []string) []string {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return fallback
+	}
+	parts := strings.Split(value, ",")
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item != "" {
+			items = append(items, item)
+		}
+	}
+	if len(items) == 0 {
+		return fallback
+	}
+	return items
 }

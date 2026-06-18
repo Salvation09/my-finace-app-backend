@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"log"
+	"time"
 
 	"my-finace-app-backend/internal/api/router"
+	"my-finace-app-backend/internal/application"
 	"my-finace-app-backend/internal/config"
 	"my-finace-app-backend/internal/infrastructure/database"
 	"my-finace-app-backend/internal/infrastructure/seed"
+	"my-finace-app-backend/internal/repository"
 )
 
 func main() {
@@ -23,6 +27,21 @@ func main() {
 
 	if err := seed.Apply(db); err != nil {
 		log.Fatalf("apply seed data: %v", err)
+	}
+
+	if cfg.QuoteSync.Enabled {
+		location, err := time.LoadLocation("Asia/Shanghai")
+		if err != nil {
+			location = time.Local
+		}
+		quoteSyncService := application.NewQuoteSyncService(
+			repository.NewPriceQuoteRepository(db),
+			application.NewEastmoneyQuoteProvider(),
+		)
+		application.StartQuoteSyncScheduler(context.Background(), quoteSyncService, application.QuoteSyncSchedule{
+			Times: cfg.QuoteSync.ScheduleTimes,
+		}, location)
+		log.Printf("quote sync scheduler enabled: %v", cfg.QuoteSync.ScheduleTimes)
 	}
 
 	engine := router.New(cfg, db)

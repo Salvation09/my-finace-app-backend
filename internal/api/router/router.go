@@ -33,6 +33,7 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 	snapshotRepo := repository.NewSnapshotRepository(db)
 	settlementRepo := repository.NewSettlementRepository(db)
 	dashboardRepo := repository.NewDashboardRepository(db)
+	diaryRepo := repository.NewDiaryRepository(db)
 
 	ownerHandler := handler.NewOwnerHandler(application.NewOwnerService(ownerRepo))
 	channelHandler := handler.NewChannelHandler(application.NewChannelService(channelRepo))
@@ -41,12 +42,20 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 	tagHandler := handler.NewTagHandler(application.NewTagService(tagRepo))
 	holdingHandler := handler.NewHoldingHandler(application.NewHoldingService(holdingRepo, accountRepo, assetRepo, tagRepo, transactionRepo))
 	priceQuoteHandler := handler.NewPriceQuoteHandler(application.NewPriceQuoteService(priceQuoteRepo, assetRepo, holdingRepo))
+	quoteSyncHandler := handler.NewQuoteSyncHandler(application.NewQuoteSyncService(priceQuoteRepo, application.NewEastmoneyQuoteProvider()))
 	setupHandler := handler.NewSetupHandler(application.NewSetupService(setupRepo))
 	transactionHandler := handler.NewTransactionHandler(application.NewTransactionService(transactionRepo))
 	correctionHandler := handler.NewCorrectionHandler(application.NewCorrectionService(correctionRepo))
 	snapshotHandler := handler.NewSnapshotHandler(application.NewSnapshotService(snapshotRepo))
 	settlementHandler := handler.NewSettlementHandler(application.NewSettlementService(settlementRepo))
 	dashboardHandler := handler.NewDashboardHandler(application.NewDashboardService(dashboardRepo))
+	diaryHandler := handler.NewDiaryHandler(application.NewDiaryService(diaryRepo, application.DiaryUploadConfig{
+		UploadRoot:    "data/uploads/review-diaries",
+		PublicBaseURL: "/uploads/review-diaries",
+		MaxBytes:      10 * 1024 * 1024,
+	}))
+
+	engine.Static("/uploads", "data/uploads")
 
 	api := engine.Group("/api/v1")
 	{
@@ -95,6 +104,9 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 
 		api.GET("/price-quotes", priceQuoteHandler.List)
 		api.POST("/price-quotes", priceQuoteHandler.Create)
+		api.POST("/quote-sync/run", quoteSyncHandler.Run)
+		api.GET("/quote-sync/runs", quoteSyncHandler.ListRuns)
+		api.GET("/quote-sync/runs/:id/items", quoteSyncHandler.ListRunItems)
 
 		api.GET("/setup/batches/current", setupHandler.CurrentBatch)
 		api.POST("/setup/batches/:batchId/accounts", setupHandler.CreateAccountItem)
@@ -164,6 +176,14 @@ func New(cfg config.Config, db *gorm.DB) *gin.Engine {
 		api.GET("/goals/ten-year-double", dashboardHandler.TenYearGoal)
 		api.GET("/reviews/monthly/:period", dashboardHandler.MonthlyReview)
 		api.POST("/reviews/monthly/:period", dashboardHandler.SaveMonthlyReview)
+
+		api.GET("/review-diaries", diaryHandler.List)
+		api.POST("/review-diaries", diaryHandler.Create)
+		api.GET("/review-diaries/:id", diaryHandler.Get)
+		api.PUT("/review-diaries/:id", diaryHandler.Update)
+		api.POST("/review-diaries/:id/delete", diaryHandler.Delete)
+		api.POST("/review-diaries/:id/attachments", diaryHandler.UploadAttachment)
+		api.POST("/review-diary-attachments", diaryHandler.UploadTemporaryAttachment)
 	}
 
 	return engine
